@@ -1,0 +1,48 @@
+name: Deploy Life and Family
+
+on:
+  push:
+    branches:
+      - main
+
+concurrency:
+  group: deploy-life-and-family
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: SSH into server and deploy
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.VPS_HOST }}
+          username: ${{ secrets.VPS_USERNAME }}
+          key: ${{ secrets.VPS_SSH_KEY }}
+          port: 22
+          command_timeout: 20m
+          script: |
+            set -e
+            cd /var/www/life-and-family
+
+            echo "Pulling latest code..."
+            git fetch origin main
+            git checkout main
+            git pull --ff-only origin main
+            echo "Commit: $(git rev-parse --short HEAD)"
+
+            echo "Building and starting the container..."
+            sudo -n /usr/bin/docker compose -f /var/www/life-and-family/docker-compose.yml up -d --build
+
+            echo "Waiting for the app to become healthy..."
+            for i in $(seq 1 30); do
+              if curl -fs http://127.0.0.1:8080/api/health > /dev/null; then
+                echo "App is healthy."
+                sudo -n /usr/bin/docker image prune -f
+                exit 0
+              fi
+              sleep 2
+            done
+            echo "ERROR: the app did not become healthy in 60 seconds."
+            exit 1
