@@ -7,8 +7,10 @@ import { Store } from './db';
 import * as R from '../shared/rules';
 import { registerRecords } from './records';
 import { registerPlan } from './plan';
+import { registerReset } from './reset';
+import { makeMailer, Mailer } from './mail';
 
-export interface Config { dbFile: string; publicOrigin: string; staticDir: string; port: number; secureCookies: boolean; trustProxy: boolean; filesDir?: string }
+export interface Config { dbFile: string; publicOrigin: string; staticDir: string; port: number; secureCookies: boolean; trustProxy: boolean; filesDir?: string; mailer?: Mailer }
 export class HttpError extends Error { constructor(public status: number, msg: string) { super(msg); } }
 export const fail = (status: number, msg: string): never => { throw new HttpError(status, msg); };
 /** Returned by a handler that wrote its own response (a file download). */
@@ -139,6 +141,7 @@ export function createApp(cfg: Config) {
     startSession(res, String(u!.id), String(req.headers['user-agent'] || ''));
     return view(String(u!.id));
   });
+  registerReset({ on, store, publicOrigin: origin, mailer: cfg.mailer || makeMailer(null), fail, throttle, hashPassword, startSession, view: (u: string) => view(u) });
   on('POST', '/api/auth/logout', ({ req, res }) => {
     const m = /(?:^|;\s*)lfe_session=([A-Za-z0-9_-]+)/.exec(req.headers.cookie || '');
     if (m) store.run('DELETE FROM sessions WHERE token_hash = ?', sha256(m[1]));
@@ -151,22 +154,57 @@ export function createApp(cfg: Config) {
     if (body.lang !== undefined) store.run('UPDATE users SET lang = ? WHERE id = ?', oneOf(body, 'lang', ['en', 'rw', 'fr'] as const), u);
     return view(u);
   });
-  on('POST', '/api/me/password', ({ uid, body, ip }) => {
+  on('POST', '/api/me/password', ({ uid, body, ip, req }) => {
     const u = need(uid); const failed = throttle(`pw|${ip}|${u}`);
     const row = store.get('SELECT password_hash FROM users WHERE id = ?', u)!;
     if (!checkPassword(String(body.current || ''), String(row.password_hash))) { failed(); fail(400, 'Your current password is not right.'); }
     const next = str(body, 'next', 200, 0); if (next.length < 10) fail(400, 'Use a new password of at least 10 characters.');
-    store.tx(() => { store.run('UPDATE users SET password_hash = ? WHERE id = ?', hashPassword(next), u); store.audit(u, null, 'Changed password', ''); });
+    // a new password signs you out on every other device, in case someone else knew the old one
+    const mine = /(?:^|;\s*)lfe_session=([A-Za-z0-9_-]+)/.exec(req.headers.cookie || '')?.[1] || '';
+    store.tx(() => { store.run('UPDATE users SET password_hash = ? WHERE id = ?', hashPassword(next), u); store.run('DELETE FROM sessions WHERE user_id = ? AND token_hash != ?', u, sha256(mine)); store.audit(u, null, 'Changed password', ''); });
     return { ok: true };
   });
 
   // families, invites, roles
   on('POST', '/api/families', ({ uid, body }) => {
     const u = need(uid), id = randomUUID(), name = str(body, 'name', 80), kind = optStr(body, 'kind', 60) || 'Household';
+    // a second family with the same name is usually a double click: ask first
+    if (!body.confirm && store.get("SELECT 1 FROM families f JOIN memberships m ON m.family_id = f.id WHERE m.user_id = ? AND m.role = 'admin' AND f.deleted_at IS NULL AND lower(f.name) = lower(?)", u, name))
+      fail(409, 'You already run a family with this name. Create another one with the same name?');
     store.tx(() => {
       store.run('INSERT INTO families (id, name, kind, created_by, created_at) VALUES (?, ?, ?, ?, ?)', id, name, kind, u, new Date().toISOString());
       store.run('INSERT INTO memberships (user_id, family_id, role, joined_at) VALUES (?, ?, ?, ?)', u, id, 'admin', new Date().toISOString());
       store.audit(u, id, 'Created family', name);
+    });
+    return view(u);
+  });
+  on('PATCH', '/api/families/:id', ({ uid, body, params: [fid] }) => {
+    const u = need(uid), c = store.core();
+    if (R.roleIn(c, u, fid) !== 'admin') fail(403, 'Only an administrator can rename the family.');
+    const name = str(body, 'name', 80), old = c.families.find(f => f.id === fid)!.name;
+    store.tx(() => { store.run('UPDATE families SET name = ? WHERE id = ?', name, fid); store.audit(u, fid, 'Renamed family', `${old} → ${name}`); });
+    return view(u);
+  });
+  // Only an empty family can be deleted: nothing in it may be lost. It is hidden, not erased, so the audit log still makes sense.
+  on('DELETE', '/api/families/:id', ({ uid, params: [fid] }) => {
+    const u = need(uid), c = store.core(), fam = c.families.find(f => f.id === fid);
+    if (!fam || R.roleIn(c, u, fid) !== 'admin') fail(403, 'Only an administrator can delete the family.');
+    const n = (sql: string, id: string) => Number(store.get(sql, id)?.n || 0);
+    if (c.memberships.some(m => m.familyId === fid && m.personId !== u)) fail(409, 'Remove the other members first. Only a family with no one else in it can be deleted.');
+    const left = [
+      [n("SELECT COUNT(*) n FROM accounts WHERE owner_kind = 'family' AND owner_id = ?", fid), 'accounts'],
+      [n("SELECT COUNT(*) n FROM asset_shares WHERE owner_kind = 'family' AND owner_id = ?", fid), 'assets'],
+      [n("SELECT COUNT(*) n FROM documents WHERE owner_kind = 'family' AND owner_id = ? AND archived_at IS NULL", fid), 'documents'],
+      [n("SELECT COUNT(*) n FROM budgets WHERE owner_kind = 'family' AND owner_id = ?", fid) + n("SELECT COUNT(*) n FROM goals WHERE owner_kind = 'family' AND owner_id = ?", fid) + n("SELECT COUNT(*) n FROM debts WHERE owner_kind = 'family' AND owner_id = ?", fid), 'plan'],
+      [n('SELECT COUNT(*) n FROM tasks WHERE family_id = ?', fid) + n("SELECT COUNT(*) n FROM events WHERE owner_kind = 'family' AND owner_id = ?", fid), 'tasks'],
+      [n("SELECT COUNT(*) n FROM messages m JOIN conversations c ON c.id = m.conv_id WHERE c.kind = 'family' AND c.family_id = ?", fid), 'messages'],
+    ].filter(([k]) => Number(k) > 0).map(([, w]) => String(w));
+    if (left.length) fail(409, `This family still has records, so it cannot be deleted: ${left.join(', ')}.`);
+    store.tx(() => {
+      store.run('DELETE FROM invites WHERE family_id = ?', fid);
+      store.run('DELETE FROM memberships WHERE family_id = ?', fid);
+      store.run('UPDATE families SET deleted_at = ? WHERE id = ?', new Date().toISOString(), fid);
+      store.audit(u, null, 'Deleted family', fam!.name);
     });
     return view(u);
   });
@@ -302,7 +340,8 @@ export function createApp(cfg: Config) {
     for (const [k, v] of Object.entries(SEC_HEADERS)) res.setHeader(k, v);
     const url = new URL(req.url || '/', 'http://x'), method = req.method || 'GET';
     if (!url.pathname.startsWith('/api/')) { if (method !== 'GET' && method !== 'HEAD') { res.writeHead(405); res.end(); return; } serveStatic(url.pathname, res); return; }
-    const ip = (cfg.trustProxy ? String(req.headers['x-forwarded-for'] || '').split(',')[0].trim() : '') || req.socket.remoteAddress || '?';
+    // Behind a proxy, the address the proxy itself saw is the LAST one in X-Forwarded-For; earlier ones are whatever the visitor sent, and could be made up.
+    const ip = (cfg.trustProxy ? String(req.headers['x-forwarded-for'] || '').split(',').pop()!.trim() : '') || req.socket.remoteAddress || '?';
     try {
       if (method !== 'GET') {
         // Cross-site request protection: same origin only, plus a custom header a form cannot send.

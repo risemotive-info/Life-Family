@@ -6,14 +6,27 @@ import { t, tx, fmtDate, fmtTime, fmtDateTime, Lang, LANGS, getLang, setLang, sa
 import { day, nameOf, roleIn, Icon, I, Row, Banner, Bar, Err, View, Ctx, Act, P, Logo } from './ui';
 import { Assets, Library, Chat, More } from './Records';
 import { Plan } from './Plan';
+import { readRoute, routeUrl } from './route';
 import * as PL from '../shared/plan';
 
 
 export function App() {
   const [s, setS] = useState<State | null>(null);
   const [phase, setPhase] = useState<'loading' | 'signed-out' | 'in'>('loading');
-  const [view, setView] = useState<View>('home');
-  const [ctx, setCtx] = useState<Ctx>('me');
+  // the screen, its tab and the family come from the address, and the address follows them
+  const [start] = useState(readRoute);
+  const [view, setView] = useState<View>(start.view);
+  const [sub, setSub] = useState(start.sub);
+  const [ctx, setCtx] = useState<Ctx>(start.family || 'me');
+  const go = (v: View, tab = '') => { setView(v); setSub(tab); };
+  useEffect(() => {
+    if (phase !== 'in') return;
+    const url = routeUrl({ view, sub, family: ctx === 'me' ? '' : ctx });
+    if (url !== location.pathname + location.search) history.pushState(null, '', url);
+    const label: Record<View, string> = { home: t('Home'), money: t('Money'), plan: t('Plan'), chat: t('Messages'), assets: t('Assets'), library: t('Documents'), family: t('Family'), ledger: t('Ledger & audit'), profile: t('My profile'), more: t('More') };
+    document.title = view === 'home' ? 'Life & Family' : `${label[view]} · Life & Family`;
+  }, [view, sub, ctx, phase]);
+  useEffect(() => { const back = () => { const r = readRoute(); setView(r.view); setSub(r.sub); setCtx(r.family || 'me'); }; addEventListener('popstate', back); return () => removeEventListener('popstate', back); }, []);
   const [quick, setQuick] = useState(false);
   const [toast, setToast] = useState('');
   const [offline, setOffline] = useState(false);
@@ -22,7 +35,10 @@ export function App() {
   const [, setLangTick] = useState(() => { setLang(savedLang()); return 0; });
   const changeLang = (l: Lang) => { setLang(l); setLangTick(n => n + 1); };
   if (s && s.me.lang && s.me.lang !== getLang()) setLang(s.me.lang);
-  useEffect(() => { api('GET', '/api/state').then(x => { setS(x); setPhase('in'); }, e => { if ((e as ApiError).status === 0) setOffline(true); setPhase('signed-out'); }); }, []);
+  // a reset link (#reset=…) opens the "choose a new password" form, even on a device where someone is signed in
+  const [resetToken] = useState(() => { const m = /^#reset=([A-Za-z0-9_-]+)$/.exec(location.hash); if (m) history.replaceState(null, '', location.pathname); return m ? m[1] : ''; });
+  useEffect(() => { const h = () => { if (/^#reset=/.test(location.hash)) location.reload(); }; addEventListener('hashchange', h); return () => removeEventListener('hashchange', h); }, []);
+  useEffect(() => { if (resetToken) { setPhase('signed-out'); return; } api('GET', '/api/state').then(x => { setS(x); setPhase('in'); }, e => { if ((e as ApiError).status === 0) setOffline(true); setPhase('signed-out'); }); }, []);
   useEffect(() => { if (!toast) return; const timer = setTimeout(() => setToast(''), 4000); return () => clearTimeout(timer); }, [toast]);
   useEffect(() => { const on = () => setOffline(false), off = () => setOffline(true); addEventListener('online', on); addEventListener('offline', off); return () => { removeEventListener('online', on); removeEventListener('offline', off); }; }, []);
   useEffect(() => { if (s) setUnread(s.unread); }, [s]);
@@ -37,10 +53,10 @@ export function App() {
     catch (e) { const err = e as ApiError; if (err.status === 401) { setS(null); setPhase('signed-out'); } setToast(tx(err.message)); return false; }
   };
   if (phase === 'loading') return <p className="empty">{t("Loading…")}</p>;
-  if (phase === 'signed-out' || !s) return <Auth onIn={x => { setS(x); setPhase('in'); setView('home'); setCtx('me'); }} offline={offline} changeLang={changeLang} />;
-  if (s.families.length === 0 && view !== 'profile') return <Shell s={s} view={view} setView={setView} act={act} setPhase={setPhase} openQuick={() => setQuick(true)} toast={toast} offline={offline} unread={unread}><Onboarding s={s} act={act} /></Shell>;
-  const p: P = { s, ctx, setCtx, act, go: setView, openQuick: () => setQuick(true), put: setS, say: setToast };
-  return <Shell s={s} view={view} setView={setView} act={act} setPhase={setPhase} openQuick={() => setQuick(true)} toast={toast} offline={offline} unread={unread}>
+  if (phase === 'signed-out' || !s) return <Auth onIn={x => { const r = readRoute(); setS(x); setPhase('in'); setView(r.view); setSub(r.sub); setCtx(r.family || 'me'); }} offline={offline} changeLang={changeLang} resetToken={resetToken} />;
+  if (s.families.length === 0 && view !== 'profile') return <Shell s={s} view={view} setView={v => go(v)} act={act} setPhase={setPhase} openQuick={() => setQuick(true)} toast={toast} offline={offline} unread={unread}><Onboarding s={s} act={act} put={setS} say={setToast} /></Shell>;
+  const p: P = { s, ctx, setCtx, act, go, sub, setSub, openQuick: () => setQuick(true), put: setS, say: setToast };
+  return <Shell s={s} view={view} setView={v => go(v)} act={act} setPhase={setPhase} openQuick={() => setQuick(true)} toast={toast} offline={offline} unread={unread}>
     {['home', 'money', 'plan', 'family', 'assets', 'library'].includes(view) && <ContextBar {...p} />}
     {view === 'home' && <Home {...p} />}
     {view === 'money' && <Money {...p} />}
@@ -87,44 +103,89 @@ function Shell({ s, view, setView, children, openQuick, toast, offline, unread }
 function LangPick({ value, onPick }: { value: Lang; onPick: (l: Lang) => void }) {
   return <div className="seg langs" role="radiogroup" aria-label="Language / Ururimi / Langue">{LANGS.map(([k, l]) => <button key={k} type="button" role="radio" aria-checked={value === k} className={value === k ? 'on' : ''} lang={k} onClick={() => onPick(k)}>{l}</button>)}</div>;
 }
-function Auth({ onIn, offline, changeLang }: { onIn: (s: State) => void; offline: boolean; changeLang: (l: Lang) => void }) {
-  const [mode, setMode] = useState<'in' | 'up'>('in');
+function Auth({ onIn, offline, changeLang, resetToken }: { onIn: (s: State) => void; offline: boolean; changeLang: (l: Lang) => void; resetToken: string }) {
+  type Mode = 'in' | 'up' | 'forgot' | 'sent' | 'reset';
+  const [mode, setMode] = useState<Mode>(resetToken ? 'reset' : 'in');
   const [name, setName] = useState(''); const [email, setEmail] = useState(''); const [pw, setPw] = useState(''); const [err, setErr] = useState(''); const [busy, setBusy] = useState(false);
-  const submit = async (e: React.FormEvent) => { e.preventDefault(); setBusy(true); setErr('');
-    try { onIn(await api('POST', mode === 'in' ? '/api/auth/login' : '/api/auth/signup', mode === 'in' ? { email, password: pw } : { name, email, password: pw, lang: getLang() })); }
-    catch (x) { setErr((x as Error).message); } finally { setBusy(false); } };
+  const [code, setCode] = useState(''), [pw2, setPw2] = useState('');
+  const go = (m: Mode) => { setMode(m); setErr(''); setPw(''); setPw2(''); };
+  const run = async (fn: () => Promise<void>) => { setBusy(true); setErr(''); try { await fn(); } catch (x) { setErr(tx((x as Error).message)); } finally { setBusy(false); } };
+  const submit = (e: React.FormEvent) => { e.preventDefault(); run(async () => onIn(await api('POST', mode === 'in' ? '/api/auth/login' : '/api/auth/signup', mode === 'in' ? { email, password: pw } : { name, email, password: pw, lang: getLang() }))); };
+  const ask = (e: React.FormEvent) => { e.preventDefault(); run(async () => { await api('POST', '/api/auth/forgot', { email }); setMode('sent'); }); };
+  const reset = (e: React.FormEvent) => { e.preventDefault(); if (pw !== pw2) return setErr(t('The two passwords are not the same.')); run(async () => onIn(await api('POST', '/api/auth/reset', { token: resetToken || code, password: pw }))); };
+  const head = mode === 'in' ? t("Sign in") : mode === 'up' ? t("Create your account") : mode === 'reset' ? t('Choose a new password') : t('Forgot your password?');
   return <div className="auth"><section className="card">
     <LangPick value={getLang()} onPick={changeLang} />
     <Logo size={56} />
-    <h1>{mode === 'in' ? t("Sign in") : t("Create your account")}</h1>
-    <p className="muted">{t("Your own records stay private. You choose what to share with each family.")}</p>
+    <h1>{head}</h1>
     {offline && <p className="err">{t("You are offline.")}</p>}
-    <div className="tabs2" role="tablist"><button role="tab" aria-selected={mode === 'in'} className={mode === 'in' ? 'on' : ''} onClick={() => setMode('in')}>{t("Sign in")}</button><button role="tab" aria-selected={mode === 'up'} className={mode === 'up' ? 'on' : ''} onClick={() => setMode('up')}>{t("Create account")}</button></div>
-    <form className="stackform" onSubmit={submit}>
-      {mode === 'up' && <><label className="lbl" htmlFor="nm">{t("Your name")}</label><input id="nm" autoComplete="name" value={name} onChange={e => setName(e.target.value)} required /></>}
-      <label className="lbl" htmlFor="em">{t("Email")}</label><input id="em" type="email" autoComplete="email" value={email} onChange={e => setEmail(e.target.value)} required />
-      <label className="lbl" htmlFor="pw">{t("Password")}</label><input id="pw" type="password" autoComplete={mode === 'in' ? 'current-password' : 'new-password'} minLength={mode === 'up' ? 10 : undefined} value={pw} onChange={e => setPw(e.target.value)} required />
-      {mode === 'up' && <p className="muted small-t">{t("At least 10 characters. A short sentence is easy to remember and hard to guess.")}</p>}
+    {(mode === 'in' || mode === 'up') && <>
+      <p className="muted">{t("Your own records stay private. You choose what to share with each family.")}</p>
+      <div className="tabs2" role="tablist"><button role="tab" aria-selected={mode === 'in'} className={mode === 'in' ? 'on' : ''} onClick={() => go('in')}>{t("Sign in")}</button><button role="tab" aria-selected={mode === 'up'} className={mode === 'up' ? 'on' : ''} onClick={() => go('up')}>{t("Create account")}</button></div>
+      <form className="stackform" onSubmit={submit}>
+        {mode === 'up' && <><label className="lbl" htmlFor="nm">{t("Your name")}</label><input id="nm" autoComplete="name" value={name} onChange={e => setName(e.target.value)} required /></>}
+        <label className="lbl" htmlFor="em">{t("Email")}</label><input id="em" type="email" autoComplete="email" value={email} onChange={e => setEmail(e.target.value)} required />
+        <label className="lbl" htmlFor="pw">{t("Password")}</label><input id="pw" type="password" autoComplete={mode === 'in' ? 'current-password' : 'new-password'} minLength={mode === 'up' ? 10 : undefined} value={pw} onChange={e => setPw(e.target.value)} required />
+        {mode === 'up' && <p className="muted small-t">{t("At least 10 characters. A short sentence is easy to remember and hard to guess.")}</p>}
+        <Err e={err} />
+        <button className="primary" disabled={busy}>{busy ? t("Please wait…") : mode === 'in' ? t("Sign in") : t("Create account")}</button>
+      </form>
+      {mode === 'in' && <button className="link" onClick={() => go('forgot')}>{t('Forgot your password?')}</button>}
+    </>}
+    {mode === 'forgot' && <form className="stackform" onSubmit={ask}>
+      <p className="muted">{t('Enter the email you use for Life & Family. We will send you a link to choose a new password.')}</p>
+      <label className="lbl" htmlFor="fem">{t("Email")}</label><input id="fem" type="email" autoComplete="email" value={email} onChange={e => setEmail(e.target.value)} required />
       <Err e={err} />
-      <button className="primary" disabled={busy}>{busy ? t("Please wait…") : mode === 'in' ? t("Sign in") : t("Create account")}</button>
-    </form>
+      <button className="primary" disabled={busy}>{busy ? t("Please wait…") : t('Send me a link')}</button>
+      <button type="button" className="link" onClick={() => go('reset')}>{t('I have a reset code')}</button>
+      <button type="button" className="link" onClick={() => go('in')}>{t('Back to sign in')}</button>
+    </form>}
+    {mode === 'sent' && <div className="stackform">
+      <p>{t('If an account uses {0}, we have sent it a link. It works once, for 30 minutes. Check your spam folder too.', [email])}</p>
+      <p className="muted small-t">{t('No email? Ask whoever runs this Life & Family server for a reset code.')}</p>
+      <button className="link" onClick={() => go('reset')}>{t('I have a reset code')}</button>
+      <button className="link" onClick={() => go('in')}>{t('Back to sign in')}</button>
+    </div>}
+    {mode === 'reset' && <form className="stackform" onSubmit={reset}>
+      {resetToken ? <p className="muted">{t('Choose a new password for your account. You will be signed out on every other device.')}</p>
+        : <><p className="muted">{t('Type the code you were given, then choose a new password. You will be signed out on every other device.')}</p>
+          <label className="lbl" htmlFor="rc">{t('Reset code')}</label><input id="rc" value={code} onChange={e => setCode(e.target.value)} autoComplete="one-time-code" autoCapitalize="characters" placeholder="ABCDE-FGHJK" required /></>}
+      <label className="lbl" htmlFor="np">{t("New password")}</label><input id="np" type="password" autoComplete="new-password" minLength={10} value={pw} onChange={e => setPw(e.target.value)} required />
+      <label className="lbl" htmlFor="np2">{t('New password, again')}</label><input id="np2" type="password" autoComplete="new-password" minLength={10} value={pw2} onChange={e => setPw2(e.target.value)} required />
+      <p className="muted small-t">{t("At least 10 characters. A short sentence is easy to remember and hard to guess.")}</p>
+      <Err e={err} />
+      <button className="primary" disabled={busy}>{busy ? t("Please wait…") : t('Save new password')}</button>
+      <button type="button" className="link" onClick={() => go('in')}>{t('Back to sign in')}</button>
+    </form>}
   </section></div>;
 }
 
 // ---------- first steps ----------
-function Onboarding({ s, act }: { s: State; act: Act }) {
+function Onboarding({ s, act, put, say }: { s: State; act: Act; put: (s: State) => void; say: (m: string) => void }) {
   return <>
     <h1>{t('Welcome, {0}', [s.me.name.split(' ')[0]])}</h1>
     <p className="muted">{t("Start a family space, or join one with an invite code from a family member. You can belong to several families later.")}</p>
-    <div className="grid"><JoinOrCreate s={s} act={act} /></div>
+    <div className="grid"><JoinOrCreate s={s} act={act} put={put} say={say} /></div>
   </>;
 }
-function JoinOrCreate({ s, act }: { s: State; act: Act }) {
+function JoinOrCreate({ s, act, put, say }: { s: State; act: Act; put: (s: State) => void; say: (m: string) => void }) {
   const [name, setName] = useState(t('{0} family', [s.me.name.split(' ').pop()])); const [code, setCode] = useState('');
+  const [busy, setBusy] = useState(false), [err, setErr] = useState('');
+  // the button waits while saving, and a second family with the same name needs a yes: both stop accidental duplicates
+  const create = async (e: React.FormEvent) => {
+    e.preventDefault(); if (busy) return; setBusy(true); setErr('');
+    const send = (confirm: boolean) => api<State>('POST', '/api/families', { name, confirm });
+    try { put(await send(false)); say(t("Family created. You are its administrator.")); }
+    catch (x) {
+      const er = x as ApiError;
+      if (er.status === 409 && window.confirm(tx(er.message))) { try { put(await send(true)); say(t("Family created. You are its administrator.")); } catch (y) { setErr(tx((y as Error).message)); } }
+      else if (er.status !== 409) setErr(tx(er.message));
+    } finally { setBusy(false); }
+  };
   return <>
-      <section className="card"><h2>{t("Start a family")}</h2><form className="stackform" onSubmit={e => { e.preventDefault(); act('POST', '/api/families', { name }, t("Family created. You are its administrator.")); }}>
+      <section className="card"><h2>{t("Start a family")}</h2><form className="stackform" onSubmit={create}>
         <label className="lbl" htmlFor="fn">{t("Family name")}</label><input id="fn" value={name} onChange={e => setName(e.target.value)} required />
-        <button className="small">{t("Create family")}</button></form></section>
+        <Err e={err} /><button className="small" disabled={busy}>{busy ? t("Please wait…") : t("Create family")}</button></form></section>
       <section className="card"><h2>{t("Join with a code")}</h2><form className="stackform" onSubmit={e => { e.preventDefault(); act('POST', '/api/invites/accept', { code }, t("You joined the family.")); }}>
         <label className="lbl" htmlFor="jc">{t("Invite code")}</label><input id="jc" value={code} autoCapitalize="characters" onChange={e => setCode(e.target.value.toUpperCase())} placeholder={t("8 letters and numbers")} required />
         <button className="small">{t("Join family")}</button></form></section>
@@ -286,11 +347,29 @@ function QuickAdd(p: P & { close: () => void }) {
 }
 
 // ---------- family ----------
+function FamilySettings(p: P) {
+  const { s, ctx, act } = p;
+  const fam = s.families.find(f => f.id === ctx)!;
+  const [name, setName] = useState(fam.name), [open, setOpen] = useState(false);
+  const alone = s.memberships.filter(m => m.familyId === ctx).length === 1;
+  return <section className="card wide"><div className="between"><h2>{t('Family settings')}</h2><button className="link" aria-expanded={open} onClick={() => setOpen(!open)}>{open ? t('Close') : t('Rename or delete')}</button></div>
+    {open && <div className="grid2">
+      <form className="stackform consent" onSubmit={e => { e.preventDefault(); act('PATCH', `/api/families/${ctx}`, { name }, t('Family renamed')); }}>
+        <b>{t('Rename')}</b>
+        <label className="lbl" htmlFor="frn">{t("Family name")}</label><input id="frn" value={name} onChange={e => setName(e.target.value)} required maxLength={80} />
+        <button className="small" disabled={!name.trim() || name.trim() === fam.name}>{t('Save name')}</button></form>
+      <div className="consent"><b>{t('Delete this family')}</b>
+        <p className="muted small-t">{alone ? t('Only an empty family can be deleted: no accounts, assets, documents, plans, tasks, events or messages. Its history stays in the audit log.') : t('Remove the other members first. Only a family with no one else in it can be deleted.')}</p>
+        <button className="small ghost danger" disabled={!alone} onClick={async () => { if (window.confirm(t('Delete "{0}"? This cannot be undone.', [fam.name])) && await act('DELETE', `/api/families/${ctx}`, undefined, t('Family deleted'))) p.setCtx('me'); }}>{t('Delete family')}</button></div>
+    </div>}
+  </section>;
+}
+
 function FamilyView(p: P) {
   const { s, ctx, act } = p;
   if (ctx === 'me') return <>
     <h1>{t("My families")}</h1>
-    <div className="grid">{s.families.map(f => <button key={f.id} className="card pick" onClick={() => p.setCtx(f.id)}><h2>{f.name}</h2><span className="muted">{t('You are {0}', [t(R.ROLE_LABEL[roleIn(s, f.id)!]).toLowerCase()])}</span></button>)}<JoinOrCreate s={s} act={act} /></div>
+    <div className="grid">{s.families.map(f => <button key={f.id} className="card pick" onClick={() => p.setCtx(f.id)}><h2>{f.name}</h2><span className="muted">{t('You are {0}', [t(R.ROLE_LABEL[roleIn(s, f.id)!]).toLowerCase()])}</span></button>)}<JoinOrCreate s={s} act={act} put={p.put} say={p.say} /></div>
   </>;
   const fam = s.families.find(f => f.id === ctx)!; const myRole = roleIn(s, ctx)!;
   const members = s.memberships.filter(m => m.familyId === ctx);
@@ -300,6 +379,7 @@ function FamilyView(p: P) {
     <h1>{fam.name}</h1>
     <Banner text={t("You see only what each member has shared with this family. Personal accounts stay private, whatever the role.")} />
     <div className="grid">
+      {myRole === 'admin' && <FamilySettings {...p} />}
       <section className="card wide"><h2>{t("Members")}</h2>
         {members.map(m => <div key={m.personId} className="row"><span className="av">{nameOf(s, m.personId)[0]}</span><div className="grow"><div className="t">{nameOf(s, m.personId)}{m.personId === s.me.id ? t(" (you)") : ''}</div><div className="s">{t(R.ROLE_LABEL[m.role])}</div></div>
           {manage && m.personId !== s.me.id && !(myRole === 'coadmin' && m.role === 'admin') && <><label className="sr" htmlFor={`r-${m.personId}`}>{t("Role")}</label>
@@ -373,7 +453,7 @@ function Ledger({ s }: P) {
             <td>{e.postings.map((x, i) => <div key={i} className="between post"><span>{line(x.line)}</span><span className={x.amount > 0 ? 'pos' : ''}>{R.fmt(x.amount, x.currency, { sign: true })}</span></div>)}</td></tr>)}
         </tbody></table></div></section>
       <section className="card"><h2>{t("Audit log")}</h2>{s.audit.length === 0 && <p className="muted">{t("No activity yet.")}</p>}
-        {s.audit.map((a, i) => <Row key={i} title={`${tx(a.action)}${a.detail ? `: ${a.detail}` : ''}`} sub={`${a.actor} · ${fmtDateTime(new Date(a.at), { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })}`} />)}
+        {s.audit.map((a, i) => <Row key={i} title={`${tx(a.action)}${a.detail ? `: ${tx(a.detail)}` : ''}`} sub={`${a.actor} · ${fmtDateTime(new Date(a.at), { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })}`} />)}
         <p className="muted small-t">{t("You see your own actions, plus family actions in families you administer.")}</p></section>
     </div>
   </>;
@@ -391,7 +471,7 @@ function Profile({ s, act, signOut }: { s: State; act: Act; signOut: () => void 
       <section className="card"><h2>{t("Password")}</h2><form className="stackform" onSubmit={async e => { e.preventDefault(); if (await act('POST', '/api/me/password', { current: cur, next }, t("Password changed"))) { setCur(''); setNext(''); } }}>
         <label className="lbl" htmlFor="pc">{t("Current password")}</label><input id="pc" type="password" autoComplete="current-password" value={cur} onChange={e => setCur(e.target.value)} required />
         <label className="lbl" htmlFor="pnx">{t("New password")}</label><input id="pnx" type="password" autoComplete="new-password" minLength={10} value={next} onChange={e => setNext(e.target.value)} required />
-        <button className="small">{t("Change password")}</button></form></section>
+        <button className="small">{t("Change password")}</button><p className="muted small-t">{t('Changing it signs you out on your other devices.')}</p></form></section>
       <section className="card"><h2>{t("Language")}</h2><p className="muted small-t">{t("The app's own words change. What people write stays as they wrote it.")}</p>
         <LangPick value={getLang()} onPick={l => { setLang(l); act('PATCH', '/api/me', { lang: l }, t('Language saved')); }} /></section>
       <section className="card"><h2>{t("Sign out")}</h2><p className="muted">{t("Signs you out on this device.")}</p><button className="small ghost" onClick={signOut}>{t("Sign out")}</button></section>
